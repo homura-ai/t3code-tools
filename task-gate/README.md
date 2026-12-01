@@ -1,13 +1,14 @@
 # task-gate
 
 `t3-task-gate` starts a T3 Code scheduled task from outside T3, from a systemd timer, cron or
-another script, and only when the task should run. Turn the task off in T3 (`enabled: false`),
-so T3 never fires it on its own. Every check runs before any agent is woken, so a tick with
+another script, and only when the task should run. T3 must never fire the task on its own: turn
+a `runNow` task off in T3 (`enabled: false`), and leave a webhook task on, since T3 refuses
+webhook deliveries to a disabled task. Every check runs before any agent is woken, so a tick with
 nothing to do costs no model turn.
 
 ```sh
-t3-task-gate TASK_ID --period 30m [--slack 2m] [--webhook-url-file FILE] [--allow-busy]
-             [--dry-run] [--json] [-- CHECK_COMMAND ...]
+t3-task-gate TASK_ID --period 30m [--slack 2m] [--webhook-url-file FILE] [--dry-run] [--json]
+             [-- CHECK_COMMAND ...]
 ```
 
 On each tick it:
@@ -26,8 +27,10 @@ On each tick it:
    means nothing to do, and the task is not started. Any other exit status is an error. The
    check runs only when nothing above deferred the tick.
 5. Starts the task with `t3 rpc scheduledTasks.runNow`. With `--webhook-url-file`, it POSTs
-   the task's webhook instead, which works for a T3 instance on another machine. The URL
-   stays out of the process list.
+   the task's webhook instead; the URL stays out of the process list. Use that only for the T3
+   whose database the gate reads, and without a webhook coalescing window
+   (`dedupe.coalesceWindowSeconds`): a delivery T3 holds back has no run yet, so the gate cannot
+   see it. A `runNow` that T3 answers with a failed dispatch is an error, not a start.
 6. Records when it started the task, so a tick that comes before T3 has written the new run
    still defers.
 
@@ -48,8 +51,8 @@ ExecStart=%h/.local/bin/t3-task-gate scheduled-task:abc --period 30m -- %h/bin/h
 
 # ~/.config/systemd/user/my-filing.timer
 [Timer]
+OnActiveSec=1min
 OnUnitActiveSec=30min
-Persistent=true
 [Install]
 WantedBy=timers.target
 ```
@@ -65,7 +68,7 @@ print(res.status, res.reason)  # started | would-start | deferred | nothing-to-d
 ```
 
 `before_start` runs right before the start, and also in a dry run, for example to move the task to
-a model that has usage left. `gate()` raises `GateError` on errors.
+a model that has usage left; the gate checks again after it. `gate()` raises `GateError` on errors.
 
 ## How it relates to T3's own options
 

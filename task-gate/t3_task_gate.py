@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Start a T3 Code scheduled task from outside T3, only when it should run.
 
-Use it for a scheduled task that is turned off in T3 and started by a systemd timer, cron or
-another script instead, so the check whether it should run never wakes an agent. On every tick:
+Use it for a scheduled task that T3 never fires on its own (turned off, or a webhook task), started
+by a systemd timer, cron or another script instead, so the check whether it should run never wakes
+an agent. On every tick:
 
 1. Takes a lock for the task, so overlapping ticks never both start it.
 2. Defers when the task's thread already has a run in progress or queued. T3 queues a start
@@ -14,7 +15,8 @@ another script instead, so the check whether it should run never wakes an agent.
    task does not skip every second tick.
 4. Optionally runs a check command: exit 0 means there is work, 1 means nothing to do (the task
    is not started), anything else is an error.
-5. Starts the task with `t3 rpc scheduledTasks.runNow`, or by POSTing its webhook, and records
+5. Starts the task with `t3 rpc scheduledTasks.runNow`, or by POSTing its webhook (on the T3 whose
+   database it reads, with no coalescing window), and records
    the start time, so a tick that comes before T3 has written the new run still sees it.
 
     t3-task-gate TASK_ID --period 30m [--slack 2m] [--webhook-url-file FILE] [--dry-run] [--json]
@@ -89,7 +91,7 @@ class GateError(Exception):
 
 
 def deferral(db_path: Path, task_id: str, period: float, slack: float, now: float,
-             recorded_start: float | None = None, allow_busy: bool = False) -> str | None:
+             recorded_start: float | None = None) -> str | None:
     """Why the task must not start now, or None."""
     try:
         db = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
@@ -110,18 +112,17 @@ def deferral(db_path: Path, task_id: str, period: float, slack: float, now: floa
         own = db.execute(f"""
             SELECT json_extract(payload_json, '$.startedAt'), requested_at, completed_at
             FROM orchestration_v2_projection_runs WHERE {where}""", args).fetchall()
-        if not allow_busy:
-            if recorded_start is not None and now - recorded_start < PENDING_GRACE and not any(
-                    (_epoch(r[1]) or 0) >= recorded_start for r in own):
-                return "the last start is not in T3's database yet"
-            if thread_id:
-                busy = db.execute("""
-                    SELECT min(requested_at) FROM orchestration_v2_projection_runs
-                    WHERE thread_id = ? AND completed_at IS NULL""", (thread_id,)).fetchone()[0]
-            else:
-                busy = min((r[1] for r in own if r[2] is None), default=None)
-            if busy:
-                return f"a run requested at {busy} is still in progress or queued"
+        if recorded_start is not None and now - recorded_start < PENDING_GRACE and not any(
+                (_epoch(r[1]) or 0) >= recorded_start for r in own):
+            return "the last start is not in T3's database yet"
+        if thread_id:
+            busy = db.execute("""
+                SELECT min(requested_at) FROM orchestration_v2_projection_runs
+                WHERE thread_id = ? AND completed_at IS NULL""", (thread_id,)).fetchone()[0]
+        else:
+            busy = min((r[1] for r in own if r[2] is None), default=None)
+        if busy:
+            return f"a run requested at {busy} is still in progress or queued"
     except sqlite3.Error as e:
         raise GateError(f"reading {db_path}: {e}") from e
     finally:
@@ -146,12 +147,18 @@ def trigger(task_id: str, webhook_url: str | None = None, t3: str | None = None)
             raise GateError(f"webhook POST failed: {e}") from e
         return
     try:
-        subprocess.run([t3 or t3_cli(), "rpc", "scheduledTasks.runNow", json.dumps({"id": task_id})],
-                       capture_output=True, text=True, timeout=60, check=True)
+        r = subprocess.run([t3 or t3_cli(), "rpc", "scheduledTasks.runNow", json.dumps({"id": task_id})],
+                           capture_output=True, text=True, timeout=60, check=True)
     except subprocess.CalledProcessError as e:
         raise GateError(f"runNow failed: {(e.stderr or e.stdout or '').strip()[:300]}") from e
     except (OSError, subprocess.SubprocessError) as e:
         raise GateError(f"runNow failed: {e}") from e
+    try:
+        task = json.loads(r.stdout).get("task") or {}
+    except (ValueError, AttributeError):
+        task = {}
+    if task.get("lastRunStatus") == "failed":  # T3 answers the call but could not dispatch the run
+        raise GateError(f"runNow failed: {task.get('lastRunError') or 'dispatch failed'}")
 
 
 def _run_check(check: Sequence[str]) -> bool:
@@ -167,7 +174,7 @@ def _run_check(check: Sequence[str]) -> bool:
 def gate(task_id: str, *, period: float, slack: float | None = None,
          check: Sequence[str] | Callable[[], bool] | None = None,
          before_start: Callable[[], None] | None = None,
-         webhook_url: str | None = None, allow_busy: bool = False, dry_run: bool = False,
+         webhook_url: str | None = None, dry_run: bool = False,
          db_path: Path | None = None, state_dir: Path | None = None, t3: str | None = None,
          clock: Callable[[], float] = time.time) -> Result:
     """Start the task if it should run now. Raises GateError on errors.
@@ -190,7 +197,7 @@ def gate(task_id: str, *, period: float, slack: float | None = None,
             recorded = None
 
         def why() -> str | None:
-            return deferral(db_path, task_id, period, slack, clock(), recorded, allow_busy)
+            return deferral(db_path, task_id, period, slack, clock(), recorded)
 
         if reason := why():
             return Result("deferred", reason)
@@ -202,6 +209,8 @@ def gate(task_id: str, *, period: float, slack: float | None = None,
                 return Result("deferred", reason)
         if before_start:
             before_start()
+            if reason := why():  # the hook may have taken a while
+                return Result("deferred", reason)
         if dry_run:
             return Result("would-start")
         started_at = clock()
@@ -226,8 +235,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help=f"timer jitter allowance (default period/5, at most {MAX_SLACK:g}s)")
     ap.add_argument("--webhook-url-file", type=Path,
                     help="POST the task's webhook URL read from this file instead of runNow")
-    ap.add_argument("--allow-busy", action="store_true",
-                    help="start even while the task's thread has a run in progress or queued")
     ap.add_argument("--state-dir", type=Path, default=None)
     ap.add_argument("--db", type=Path, default=None)
     ap.add_argument("--dry-run", action="store_true")
@@ -236,7 +243,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         url = a.webhook_url_file.read_text().strip() if a.webhook_url_file else None
         res = gate(a.task_id, period=a.period, slack=a.slack, check=check, webhook_url=url,
-                   allow_busy=a.allow_busy, dry_run=a.dry_run, db_path=a.db, state_dir=a.state_dir)
+                   dry_run=a.dry_run, db_path=a.db, state_dir=a.state_dir)
     except (GateError, OSError) as e:
         print(f"t3-task-gate: {a.task_id}: {e}", file=sys.stderr)
         return 1

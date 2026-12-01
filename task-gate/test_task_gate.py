@@ -17,7 +17,7 @@ import t3_task_gate as g
 
 TASK = "scheduled-task:command:mcp:x:schedule-task:filing"
 THREAD = "thread:project:p:t"
-T0 = dt.datetime(2026, 12, 1, 20, 56, tzinfo=dt.timezone.utc).timestamp()
+T0 = 1_800_000_000.0
 
 
 def iso(epoch):
@@ -83,8 +83,8 @@ class GateTest(unittest.TestCase):
         self.assertIn(json.dumps({"id": TASK}), self.env.calls.read_text())
 
     def test_incident_replay_busy_ticks_never_queue(self):
-        # 2026-12-01: a run in the filing thread lasted 20:56-21:57 UTC; the 21:26 and 21:56 ticks
-        # queued behind it and both started at 21:57. Here they defer, and one start follows.
+        # A run in the task's thread lasts 61 minutes. Without the gate, the ticks at +30 and +60
+        # queue behind it and both start back to back at +61. Here they defer, and one start follows.
         e = self.env
         long_run = e.run(T0, T0, task=False)
         for minutes in (30, 60):
@@ -126,6 +126,19 @@ class GateTest(unittest.TestCase):
         e.run(T0 + 0.5, T0 + 1, T0 + 2)
         self.assertEqual(e.gate(T0 + 5, period=0).status, "started")
         self.assertEqual(e.starts(), 2)
+
+    def test_rechecks_after_start_hook(self):
+        e = self.env
+        r = e.gate(T0, before_start=lambda: e.run(T0, T0))  # a run appears while the hook works
+        self.assertEqual((r.status, e.starts()), ("deferred", 0))
+
+    def test_failed_dispatch_is_an_error(self):
+        reply = json.dumps({"task": {"lastRunStatus": "failed", "lastRunError": "no provider"}})
+        self.env.t3.write_text(f"#!/bin/sh\necho '{reply}'\n")
+        with self.assertRaises(g.GateError) as cm:
+            self.env.gate(T0)
+        self.assertIn("no provider", str(cm.exception))
+        self.assertFalse(any((self.env.root / "state").glob("*.json")))
 
     def test_check_nothing_to_do_and_error(self):
         self.assertEqual(self.env.gate(T0, check=["false"]).status, "nothing-to-do")
