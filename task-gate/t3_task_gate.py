@@ -157,6 +157,8 @@ def trigger(task_id: str, webhook_url: str | None = None, t3: str | None = None)
         task = json.loads(r.stdout).get("task") or {}
     except (ValueError, AttributeError):
         task = {}
+    if not isinstance(task, dict):
+        task = {}
     if task.get("lastRunStatus") == "failed":  # T3 answers the call but could not dispatch the run
         raise GateError(f"runNow failed: {task.get('lastRunError') or 'dispatch failed'}")
 
