@@ -3,7 +3,7 @@
 Tools for running many coding agents at once in [T3 Code](https://github.com/pingdotgg/t3code):
 starting and reviving a team of agent threads, building T3 Code in the cloud, restarting it when
 it dies, loading new builds, measuring autoreviewers, and letting humans answer agents from a
-kanban board. Each folder has its own README with setup and usage.
+kanban board, and starting scheduled tasks only when they should run. Each folder has its own README with setup and usage.
 
 The scripts are Python 3 standard library (plus one bash script); `slop/board-relay/wekan/` is Podman
 and Caddy config. Most tools talk to T3 Code
@@ -24,6 +24,11 @@ itself if T3 doesn't come up or the configured wake command returns failure twic
 or launch errors abort without rollback. It needs a `~/.local/bin/t3code` launcher that starts the newest
 AppImage in the build folder. Run its tests with
 `python3 -m unittest discover -s load-build -p 'test_*.py' -v`.
+
+**`task-gate/`** has `t3-task-gate`, which starts a scheduled task from a timer or script only
+when it should run: never while the task's thread has a run in progress or queued, at most once
+per period counted from the run's actual start, and only when an optional check command finds
+work. Tests run with `cd task-gate && python3 -m unittest -v test_task_gate`.
 
 ## slop/
 
